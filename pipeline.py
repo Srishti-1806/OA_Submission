@@ -44,31 +44,51 @@ class VoiceAgentPipeline:
     # STREAM CHAT  —  generic LLM call, yields tokens
     # =========================================================
 
-    def stream_chat(self, prompt: str, system: str = "You are a helpful AI agent."):
+    def stream_chat(self, prompt: str, context: list | None = None, system: str = "You are a helpful AI agent."):
         from groq import Groq
 
         client = Groq(api_key=os.environ["GROQ_API_KEY"])
 
         try:
+            messages = [{"role": "system", "content": system}]
+
+            if context:
+                # Keep last 10 messages = 5 full turns (user + assistant pairs)
+                for msg in context[-10:]:
+                    messages.append({
+                        "role": msg["role"],
+                        "content": msg["content"]
+                    })
+
+            messages.append({"role": "user", "content": prompt})
+
             resp = client.chat.completions.create(
                 model=os.getenv("GROQ_LLM_MODEL", "llama-3.3-70b-versatile"),
-                messages=[
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": prompt},
-                ],
+                messages=messages,
                 temperature=0.3,
                 max_tokens=1024,
             )
 
-            text = resp.choices[0].message.content
+            text = resp.choices[0].message.content or ""
 
-            if not text:
-                yield "No response generated."
-            else:
-                yield text
+            usage = getattr(resp, "usage", None)
+
+            tokens = {
+                "prompt": usage.prompt_tokens if usage else 0,
+                "completion": usage.completion_tokens if usage else 0,
+                "total": usage.total_tokens if usage else 0,
+            }
+
+            yield {
+                "text": text if text else "No response generated.",
+                "tokens": tokens
+            }
 
         except Exception as e:
-            yield f"Error: {str(e)}"
+            yield {
+                "text": f"Error: {str(e)}",
+                "tokens": {"prompt": 0, "completion": 0, "total": 0}
+            }
 
     # =========================================================
     # STREAM CODE  —  yields clean code tokens
@@ -79,7 +99,6 @@ class VoiceAgentPipeline:
 
         client = Groq(api_key=os.environ["GROQ_API_KEY"])
 
-        # FIX: description was unused in old prompt
         prompt = (
             f"Write clean, well-commented {language} code that does the following:\n\n"
             f"{description}\n\n"
@@ -101,7 +120,6 @@ class VoiceAgentPipeline:
         for chunk in stream:
             token = chunk.choices[0].delta.content
             if token:
-                # Strip accidental markdown fences
                 token = re.sub(r"```\w*", "", token)
                 yield token
 
@@ -110,10 +128,6 @@ class VoiceAgentPipeline:
     # =========================================================
 
     def detect_intent(self, text: str, context: list | None = None) -> dict:
-        """
-        Uses the LLM to classify intent as JSON.
-        Falls back to keyword matching if the API call fails.
-        """
         from groq import Groq
         import json
 
@@ -129,78 +143,145 @@ Schema:
   "filename": "<suggested filename with extension, or null>",
   "language": "python" | "javascript" | "typescript" | "java" | "cpp" | "c" | "html" | "css" | "bash" | "text" | null,
   "sub_intents": ["intent1", "intent2"] | null,
+  "tasks": [
+    {"intent": "...", "transcript": "...", "filename": "...", "language": "..."},
+    ...
+  ] | null,
   "reasoning": "<one short sentence>"
 }
 
 Intent rules:
 - create_file  : user wants a new file or folder created (can be empty)
 - write_code   : user wants code generated and saved to a file
-- summarize    : user wants text summarised (may also ask to save it)
-- general_chat : open-ended question or conversation — no file operation
-- compound     : TWO or more clearly distinct actions in one utterance
-                 (e.g. "write a retry function AND explain what backoff means")
+- write_letter : user wants a formal letter or email written
+- summarize    : user wants text summarised (may also ask to save it).
+                 IMPORTANT: if the conversation history shows the assistant just
+                 gave a long answer, and the user now says something short like
+                 "summarize", "summarize it", "summarize karo", "summarize this",
+                 "tldr", "short mein batao" — classify as summarize. The handler
+                 will pull the content from context automatically.
+- general_chat : open-ended question or conversation — no file operation.
+                 THIS INCLUDES: recipes, cooking instructions, food queries,
+                 general knowledge questions, how-to questions, definitions,
+                 explanations of concepts. Do NOT classify these as write_code.
+- compound     : TWO or more clearly distinct actions in one request, even if
+                 not joined by "and". Examples:
+                 "make a python file to add two numbers, and write a sick leave letter to principal"
+                 "create a calculator in js, also summarize what recursion is"
+                 "write a c++ sorting program and make a leave application"
+  For compound intent, you MUST populate the "tasks" array. Each task must have:
+    - intent: the sub-intent for that task
+    - transcript: the portion of text describing ONLY that task (self-contained, enough for the handler to act on)
+    - filename: suggested filename with extension (or null)
+    - language: programming language (or null)
+
+- Use compound whenever two or more separate deliverables are requested.
+- The "tasks" array must have one entry per distinct deliverable.
+
+IMPORTANT EXAMPLES of general_chat (NOT write_code):
+- "matar paneer ki recipe batao" -> general_chat
+- "biryani kaise banate hain" -> general_chat
+- "what is photosynthesis" -> general_chat
+- "tell me about black holes" -> general_chat
+
+SAVE FOLLOW-UP RULE (very important):
+If the conversation history shows the assistant just gave any response (recipe, explanation,
+general answer, etc.), and the user now says something short like:
+"txt mein save kar", "save kar", "save it", "file mein save karo", "txt file mein de do",
+"save as txt", "save this", "isko save karo", "file bana do", "txt mein de"
+— classify as create_file with filename like "output.txt" or topic-based name.
+The handler will pull the content from context automatically.
+Do NOT classify these as general_chat.
 """
+
+        # Build messages with last 5 turns of context so classifier understands follow-ups
+        classifier_messages = [{"role": "system", "content": system}]
+        if context:
+            for msg in context[-10:]:
+                classifier_messages.append({
+                    "role": msg["role"],
+                    "content": msg["content"],
+                })
+        classifier_messages.append({"role": "user", "content": text})
 
         try:
             resp = client.chat.completions.create(
                 model=os.getenv("GROQ_LLM_MODEL", "llama-3.3-70b-versatile"),
-                messages=[
-                    {"role": "system", "content": system},
-                    {"role": "user",   "content": text},
-                ],
+                messages=classifier_messages,
                 temperature=0,
-                max_tokens=256,
+                max_tokens=512,
             )
 
             raw = resp.choices[0].message.content.strip()
-
-            # Strip accidental fences
             raw = re.sub(r"```\w*\n?", "", raw).strip()
-
             return json.loads(raw)
 
         except Exception:
-            # Graceful fallback — keyword matching
             return self._keyword_intent(text)
 
     def _keyword_intent(self, text: str) -> dict:
         t = text.lower()
 
         # -----------------------------
-        # COMPOUND
+        # FOOD / RECIPE — must check BEFORE code keywords
+        # so "recipe" or "kaise banate" never triggers write_code
         # -----------------------------
-        if " and " in t:
+        food_keywords = [
+            "recipe", "banao", "banate", "khana", "food", "cook",
+            "dish", "ingredient", "tadka", "masala", "curry",
+            "sabzi", "dal", "roti", "rice", "biryani", "paneer",
+            "matar", "aloo", "chicken", "mutton", "dessert", "sweet",
+            "chai", "coffee", "juice", "sauce", "soup",
+        ]
+        if any(x in t for x in food_keywords):
             return {
-                "intent": "compound",
+                "intent": "general_chat",
                 "filename": None,
                 "language": None,
                 "sub_intents": None
             }
 
         # -----------------------------
-        # WRITE CODE (highest priority)
+        # COMPOUND — "and" OR multiple distinct action keywords in one request
+        # -----------------------------
+        action_keywords = ["write", "make", "create", "generate", "summarize", "explain", "code", "letter", "file"]
+        action_hits = sum(1 for kw in action_keywords if kw in t)
+        has_comma_compound = "," in t and action_hits >= 2
+
+        if " and " in t or has_comma_compound:
+            return {
+                "intent": "compound",
+                "filename": None,
+                "language": None,
+                "sub_intents": None,
+                "tasks": None,
+            }
+
+        # -----------------------------
+        # WRITE CODE (highest priority among tech intents)
+        # Only trigger on explicit programming keywords
         # -----------------------------
         if any(x in t for x in [
             "write code",
             "generate code",
             "code for",
             "linked list",
-            "stack",
-            "queue",
-            "tree",
+            "stack overflow",  # tightened: "stack" alone too broad
+            "data structure",
             "algorithm",
             "implement",
-            "function",
-            "cpp",
-            "c++",
-            "javascript",
-            "js",
-            "java",
-            "c#",
-            "emu32"
+            " function ",      # space-padded to avoid "function" in general English
+            "program to",      # "program to do X" vs generic "program"
+            "write a program",
+            "python script",
+            "cpp program",
+            "c++ program",
+            "javascript code",
+            "js code",
+            "java code",
+            "emu32",
         ]):
 
-            # default language
             language = "python"
 
             if "cpp" in t or "c++" in t:
@@ -269,10 +350,8 @@ Intent rules:
             "summarize",
             "summary",
             "summarise",
-            "history",
-            "who is",
-            "tell me about",
-            "explain"
+            "short mein",
+            "tldr",
         ]):
             return {
                 "intent": "summarize",
@@ -282,28 +361,64 @@ Intent rules:
             }
 
         # -----------------------------
-        # DEFAULT
+        # SAVE FOLLOW-UP — "txt mein save kar", "save kar", "file mein de" etc.
+        # Yeh general_chat se pehle check karna zaroori hai
         # -----------------------------
+        save_keywords = [
+            "save kar", "save it", "save this", "save karo",
+            "txt mein", "txt file", "text file", "file mein save",
+            "file bana", "file de do", "mein de do", "mein save",
+            "as txt", ".txt", "isko save", "save as",
+        ]
+        if any(x in t for x in save_keywords):
+            return {
+                "intent": "create_file",
+                "filename": "output.txt",
+                "language": "text",
+                "sub_intents": None
+            }
+
         return {
             "intent": "general_chat",
             "filename": None,
             "language": None,
             "sub_intents": None
         }
+
     # =========================================================
     # EXECUTE  —  dispatch to correct handler
     # =========================================================
 
     def execute_action(self, data: dict, confirmed: bool = True) -> dict:
         intent = data.get("intent", "general_chat")
-        text = data.get("transcript", "").lower()
-        # if user pasted code-like text → treat as write_code
-        if any(x in text for x in ["np.", "import", "=", "array(", "print("]):
-            intent = "write_code"
+        text   = data.get("transcript", "").lower()
 
-        # if user asked both create + code
-        if "create" in text and any(x in text for x in ["code", "linked", "function"]):
-            intent = "write_code"
+        data.setdefault("context", [])
+
+        # ── BUG FIX: Removed the aggressive intent override that was turning
+        # general_chat (recipes, etc.) into write_code.
+        #
+        # The old logic used broad keywords like "sort", "print(", "import"
+        # which appear in everyday Hindi/English sentences and recipes.
+        #
+        # New logic: only override create_file → write_code when transcript
+        # contains VERY explicit programming patterns (parentheses + dot notation,
+        # or explicit "program to / write code" phrases). General chat like recipes
+        # is NEVER reclassified here.
+        # -----------------------------------------------------------------
+        explicit_code_signals = [
+            "write code",
+            "generate code",
+            "program to ",
+            "write a program",
+            "def ",          # actual Python syntax in input
+            "int main(",     # C/C++ syntax
+            "public static", # Java
+        ]
+        if intent == "create_file":
+            if any(x in text for x in explicit_code_signals):
+                intent = "write_code"
+        # NOTE: general_chat is NEVER overridden here.
 
         handlers = {
             "create_file": self._create_file,
@@ -317,21 +432,71 @@ Intent rules:
 
         handler = handlers.get(intent, self._chat)
         return handler(data)
+
     # =========================================================
     # CHAT
     # =========================================================
 
     def _chat(self, d: dict) -> dict:
-        prompt = d["transcript"]
+        prompt   = d["transcript"]
+        context  = d.get("context", [])
+        t        = prompt.lower()
 
-        full = "".join(self.stream_chat(prompt)).strip()
+        # ── SAVE FOLLOW-UP FIX ──────────────────────────────────────────────
+        # Agar user ne short message mein "save/txt" bola aur context mein
+        # pichla assistant response hai, toh woh content file mein save karo.
+        # Yeh tab hota hai jab detect_intent ne "general_chat" diya lekin
+        # user clearly pichla jawab save karna chahta tha.
+        # ────────────────────────────────────────────────────────────────────
+        save_triggers = [
+            "save kar", "save it", "save this", "save karo",
+            "txt mein", "txt file", "text file", "file mein save",
+            "file bana", "file de do", "mein de do", "mein save",
+            "as txt", ".txt", "isko save", "save as",
+        ]
+        is_short = len(prompt.split()) <= 8
+        wants_save = any(x in t for x in save_triggers)
+
+        if is_short and wants_save and context:
+            # Pichla assistant message dhundo
+            prev_content = None
+            for msg in reversed(context):
+                if msg.get("role") == "assistant":
+                    candidate = msg.get("content", "").strip()
+                    # Token stats line hata do
+                    candidate = re.sub(r"\n+🔢 Tokens:.*", "", candidate).strip()
+                    if len(candidate.split()) > 10:
+                        prev_content = candidate
+                        break
+
+            if prev_content:
+                filename = "output.txt"
+                path = OUTPUT_DIR / filename
+                path.write_text(prev_content, encoding="utf-8")
+                return {
+                    "intent":       "create_file",
+                    "output":       f"✅ Saved to output/{filename}",
+                    "file_path":    str(path),
+                    "file_content": prev_content,
+                    "filename":     filename,
+                    "tokens":       {"prompt": 0, "completion": 0, "total": 0},
+                }
+
+        result = list(self.stream_chat(prompt, context))[0]
+
+        full = result["text"]
+        tokens = result["tokens"]
 
         if not full:
             full = "No response generated."
 
+        time = tokens['total'] * 0.0005
+        stats = f"\n\n🔢 Tokens: {tokens['total']} | ⏱️ est. time: {time:.2f}s"
+
         return {
             "intent": "general_chat",
-            "output": full,
+            "output": full + stats,
+            "tokens": tokens,
             "file_path": None
         }
 
@@ -340,33 +505,47 @@ Intent rules:
     # =========================================================
 
     def _summarize(self, d: dict) -> dict:
-        text = d["transcript"]
+        transcript = d["transcript"]
+        context    = d.get("context", [])
 
-        save = bool(re.search(r"\bsave\b|\bfile\b|\btxt\b", text, re.IGNORECASE))
+        save = bool(re.search(r"\bsave\b|\bfile\b|\btxt\b", transcript, re.IGNORECASE))
+
+        is_followup = len(transcript.split()) <= 6
+        text_to_summarize = transcript
+
+        if is_followup and context:
+            for msg in reversed(context):
+                if msg.get("role") == "assistant":
+                    candidate = msg.get("content", "").strip()
+                    candidate = re.sub(r"\n+🔢 Tokens:.*", "", candidate).strip()
+                    if len(candidate.split()) > 20:
+                        text_to_summarize = candidate
+                        break
 
         prompt = f"""
-    Summarize the following text in plain English paragraph.
+Summarize the following text in plain English paragraph.
 
-    Rules:
-    - no code
-    - no python
-    - no javascript
-    - no bullets
-    - no examples
-    - only paragraph
+Rules:
+- no code
+- no python
+- no javascript
+- no bullets
+- no examples
+- only paragraph
 
-    TEXT:
-    {text}
-    """
+TEXT:
+{text_to_summarize}
+"""
 
-        summary = "".join(
-            self.stream_chat(
-                prompt,
-                system="You are a summarizer. Never output code."
-            )
-        ).strip()
+        result = list(self.stream_chat(
+            prompt,
+            context=None,
+            system="You are a summarizer. Never output code."
+        ))[0]
 
-        # HARD FILTER — if model still returns code
+        summary = result["text"]
+        tokens  = result["tokens"]
+
         if any(x in summary.lower() for x in [
             "def ",
             "import ",
@@ -375,17 +554,20 @@ Intent rules:
             "function(",
             "```"
         ]):
-            summary = "".join(
-                self.stream_chat(
-                    f"Summarize in plain English paragraph only:\n{text}",
-                    system="Return only human readable summary. No code."
+            result = list(self.stream_chat(
+                prompt,
+                context=None,
+                system=(
+                    "You are a summarizer. "
+                    "Return only plain prose paragraphs. No code, no bullets, no markdown."
                 )
-            ).strip()
+            ))[0]
+            summary = result["text"]
+            tokens  = result["tokens"]
 
         if not summary:
             summary = "No summary generated."
 
-        # If not saving, still return content (for UI)
         if not save:
             return {
                 "intent": "summarize",
@@ -395,49 +577,81 @@ Intent rules:
                 "filename": None
             }
 
-        # Save file
         filename = "summary.txt"
         path = OUTPUT_DIR / filename
         path.write_text(summary, encoding="utf-8")
 
-        # IMPORTANT: for download button
-        with open(path, "rb") as f:
-            file_bytes = f.read()
-
         return {
             "intent": "summarize",
-            "output": summary + f"\n\n✅ Saved to output/{filename}",
+            "output": summary + f"\n\n📊 Tokens Used: {tokens['total']}",
             "file_path": str(path),
             "file_content": summary,
-            "file_bytes": file_bytes,
-            "filename": filename
+            "filename": filename,
+            "tokens": tokens
         }
+
     # =========================================================
     # CREATE FILE
     # =========================================================
 
     def _create_file(self, d: dict) -> dict:
-        filename = self._safe_filename(d.get("filename") or "new_file.txt")
-        path = OUTPUT_DIR / filename
+        filename  = self._safe_filename(d.get("filename") or "output.txt")
+        path      = OUTPUT_DIR / filename
+        context   = d.get("context", [])
+        transcript = d.get("transcript", "").lower()
 
+        # ── SAVE FOLLOW-UP FIX ──────────────────────────────────────────────
+        # Agar yeh follow-up save request hai (short + save keyword),
+        # toh pichla assistant response file mein likhdo, empty stub nahi.
+        # ────────────────────────────────────────────────────────────────────
+        save_triggers = [
+            "save kar", "save it", "save this", "save karo",
+            "txt mein", "txt file", "text file", "file mein save",
+            "file bana", "file de do", "mein de do", "mein save",
+            "as txt", ".txt", "isko save", "save as",
+        ]
+        is_followup = len(transcript.split()) <= 8
+        wants_save  = any(x in transcript for x in save_triggers)
+
+        prev_content = None
+        if is_followup and wants_save and context:
+            for msg in reversed(context):
+                if msg.get("role") == "assistant":
+                    candidate = msg.get("content", "").strip()
+                    candidate = re.sub(r"\n+🔢 Tokens:.*", "", candidate).strip()
+                    if len(candidate.split()) > 10:
+                        prev_content = candidate
+                        break
+
+        if prev_content:
+            path.write_text(prev_content, encoding="utf-8")
+            return {
+                "intent":       "create_file",
+                "filename":     filename,
+                "file_path":    str(path),
+                "file_content": prev_content,
+                "output":       f"✅ Saved to output/{filename}",
+            }
+
+        # Normal empty file creation
         ext = path.suffix.lower()
-
         stubs = {
-            ".py": '"""\nCreated by VoiceAgent\n"""\n\n',
+            ".py": '''"""\nCreated by VoiceAgent\n"""\n\n''',
             ".js": "// Created by VoiceAgent\n\n",
             ".html": "<!DOCTYPE html>\n<html>\n<body>\n\n</body>\n</html>\n",
             ".md": f"# {path.stem}\n\n",
         }
-
-        content = stubs.get(ext, "")
-        path.write_text(content, encoding="utf-8")
+        file_content_stub = stubs.get(ext, "")
+        path.write_text(file_content_stub, encoding="utf-8")
 
         return {
-            "intent": "create_file",
-            "filename": filename,
-            "file_path": str(path),
-            "output": f"✅ Created output/{filename}",
+            "intent":       "create_file",
+            "filename":     filename,
+            "file_path":    str(path),
+            "file_content": file_content_stub,
+            "output":       f"✅ Created output/{filename}",
         }
+
 
     # =========================================================
     # CREATE FOLDER + FILES (GENERIC)
@@ -454,7 +668,6 @@ Intent rules:
 
         created = []
 
-        # FastAPI template
         if "fastapi" in text:
             (base / "routers").mkdir(exist_ok=True)
             (base / "models").mkdir(exist_ok=True)
@@ -467,7 +680,6 @@ Intent rules:
                 "schemas/__init__.py": "",
             }
 
-        # React template
         elif "react" in text:
             (base / "components").mkdir(exist_ok=True)
 
@@ -477,13 +689,11 @@ Intent rules:
                 "components/Header.jsx": "export default function Header(){ return <div>Header</div> }"
             }
 
-        # C++ template
         elif "cpp" in text or "c++" in text:
             files = {
                 "main.cpp": "#include <iostream>\nusing namespace std;\n\nint main(){\n cout<<\"Hello\";\n}\n"
             }
 
-        # generic python
         else:
             files = {
                 "main.py": "def main():\n    print('hello project')\n\nif __name__=='__main__':\n    main()\n"
@@ -500,6 +710,7 @@ Intent rules:
             "file_path": str(base),
             "output": f"✅ Created folder {name} with {len(created)} files"
         }
+
     # =========================================================
     # WRITE CODE
     # =========================================================
@@ -508,7 +719,6 @@ Intent rules:
         description = d["transcript"]
         language    = d.get("language") or "python"
 
-        # Infer filename if not provided
         filename = d.get("filename")
         if not filename:
             ext_map = {
@@ -523,11 +733,25 @@ Intent rules:
                 "bash":       ".sh",
                 "text":       ".txt",
             }
-            filename = f"generated{ext_map.get(language.lower(), '.txt')}"
+
+            # BUG FIX: agar user ne transcript mein "txt file" ya "text file" bola ho
+            # toh extension .txt rakho, language-based extension mat do
+            transcript_lower = description.lower()
+            if any(x in transcript_lower for x in ["in txt", "in a txt", "txt file", "text file", "as txt", ".txt"]):
+                filename = "generated.txt"
+            else:
+                filename = f"generated{ext_map.get(language.lower(), '.py')}"
 
         filename = self._safe_filename(filename)
+
         folder = d.get("folder")
-        path = OUTPUT_DIR / folder / filename if folder else OUTPUT_DIR / filename
+        if folder:
+            folder = self._safe_filename(folder)
+            path = OUTPUT_DIR / folder / filename
+        else:
+            path = OUTPUT_DIR / filename
+
+        path.parent.mkdir(parents=True, exist_ok=True)
 
         code = "".join(self.stream_code(description, language)).strip()
         path.write_text(code, encoding="utf-8")
@@ -537,91 +761,137 @@ Intent rules:
             "filename":     filename,
             "file_path":    str(path),
             "file_content": code,
-            "output":       code,          # shown in chat as code block
+            "output":       code,
         }
 
     # =========================================================
-# WRITE LETTER
-# =========================================================
-
-
+    # WRITE LETTER  —  BUG FIX: safe FPDF rendering
+    # =========================================================
 
     def _write_letter(self, d: dict) -> dict:
         text = d["transcript"]
 
         prompt = f"""
-    Write a professional formal letter based on this request:
+Write a professional formal letter based on this request:
 
-    {text}
+{text}
 
-    Rules:
-    - Proper formatting
-    - Sender address
-    - Date
-    - Subject
-    - Body
-    - Closing
-    - No markdown
-    Return only the letter
-    """
+Rules:
+- Proper formatting
+- Sender address
+- Date
+- Subject
+- Body
+- Closing
+- No markdown
+Return only the letter
+"""
 
-        letter = "".join(self.stream_chat(prompt)).strip()
+        result = list(self.stream_chat(
+            prompt,
+            context=d.get("context"),
+            system="You are a professional letter writer."
+        ))[0]
+
+        letter = result.get("text", "").strip()
+        tokens = result.get("tokens", {"total": 0})
 
         if not letter:
             letter = "No content generated."
 
-        # ensure proper filename
         filename = d.get("filename") or "letter.pdf"
         filename = self._safe_filename(filename)
 
-        if not filename.lower().endswith(".pdf"):
-            filename += ".pdf"
+        # BUG FIX: agar user ne "txt" maanga ho transcript mein, toh .txt mein save karo
+        # Pehle yeh hamesha .pdf force karta tha chahe user kuch bhi bole
+        transcript_lower = d.get("transcript", "").lower()
+        want_txt = any(x in transcript_lower for x in ["in txt", "txt file", "text file", "as txt", ".txt"])
 
-        path = OUTPUT_DIR / filename
+        if want_txt:
+            if not filename.lower().endswith(".txt"):
+                filename = Path(filename).stem + ".txt"
+            path = OUTPUT_DIR / filename
+            path.write_text(letter, encoding="utf-8")
+            file_bytes = path.read_bytes()
+        else:
+            if not filename.lower().endswith(".pdf"):
+                filename += ".pdf"
+            path = OUTPUT_DIR / filename
+            pdf = FPDF()
+            pdf.add_page()
+            pdf.set_auto_page_break(auto=True, margin=15)
+            pdf.set_left_margin(15)
+            pdf.set_right_margin(15)
+            pdf.set_font("Arial", size=12)
+            effective_width = pdf.w - pdf.l_margin - pdf.r_margin
+            for line in letter.split("\n"):
+                safe_line = line.encode("latin-1", errors="replace").decode("latin-1")
+                pdf.multi_cell(effective_width, 8, safe_line)
+            pdf.output(str(path))
+            with open(path, "rb") as f:
+                file_bytes = f.read()
 
-        # CREATE PDF
-        pdf = FPDF()
-        pdf.add_page()
-        pdf.set_auto_page_break(auto=True, margin=15)
-        pdf.set_font("Arial", size=12)
-
-        for line in letter.split("\n"):
-            pdf.multi_cell(0, 8, line)
-
-        pdf.output(str(path))
-
-        # READ FILE AFTER CREATION (SAFE)
-        with open(path, "rb") as f:
-            file_bytes = f.read()
+        stats = f"\n\n📊 Stats:\n- 🔢 Tokens: {tokens.get('total', 0)}"
 
         return {
             "intent": "write_letter",
             "filename": filename,
             "file_path": str(path),
-            "output": letter,
+            "output": letter + stats,
+            "file_content": letter,
             "file_bytes": file_bytes,
+            "tokens": tokens,
         }
+
     # =========================================================
-    # COMPOUND  —  split on "and", run each sub-intent
+    # COMPOUND  —  use LLM-provided tasks list, fallback to "and" split
     # =========================================================
 
     def _compound(self, d: dict) -> dict:
-        text     = d["transcript"]
-        parts    = [p.strip() for p in re.split(r"\band\b", text) if p.strip()]
-        outputs  = []
-        last_fp  = None
+        text    = d["transcript"]
+        context = d.get("context", [])
 
-        for part in parts:
-            sub_intent = self.detect_intent(part)
-            res = self.execute_action({**sub_intent, "transcript": part})
+        tasks = d.get("tasks")
+
+        if not tasks:
+            raw_parts = [p.strip() for p in re.split(r"\band\b|,(?!\s*\d)", text) if p.strip()]
+            if len(raw_parts) < 2:
+                raw_parts = [text]
+            tasks = []
+            for part in raw_parts:
+                sub = self.detect_intent(part, context)
+                tasks.append({
+                    "intent":     sub.get("intent", "general_chat"),
+                    "transcript": part,
+                    "filename":   sub.get("filename"),
+                    "language":   sub.get("language"),
+                })
+
+        outputs     = []
+        all_results = []
+        last_fp     = None
+
+        for task in tasks:
+            task_data = {
+                **task,
+                "transcript": task.get("transcript", text),
+                "context":    context,
+            }
+            try:
+                res = self.execute_action(task_data, confirmed=True)
+            except Exception as e:
+                res = {"output": f"❌ Error: {e}", "intent": task.get("intent")}
+
             outputs.append(res.get("output", ""))
+            all_results.append(res)
             if res.get("file_path"):
                 last_fp = res["file_path"]
 
         return {
-            "intent":    "compound",
-            "output":    "\n\n---\n\n".join(outputs),
-            "file_path": last_fp,
+            "intent":      "compound",
+            "output":      "\n\n---\n\n".join(outputs),
+            "file_path":   last_fp,
+            "all_results": all_results,
         }
 
     # =========================================================
@@ -641,6 +911,6 @@ Intent rules:
     # =========================================================
 
     def _safe_filename(self, name: str, default: str = "output.txt") -> str:
-        name = Path(name).name                    # strip any directory parts
-        name = re.sub(r"[^\w.\-]", "_", name)    # allow only safe chars
+        name = Path(name).name
+        name = re.sub(r"[^\w.\-]", "_", name)
         return name or default

@@ -132,7 +132,6 @@ h3 { font-weight: 600 !important; color: var(--text-muted) !important; font-size
 .badge-compound { background: rgba(244,114,182,.10); color: var(--accent-pink);   border: 1px solid rgba(244,114,182,.2); }
 
 /* ── Code card ── */
-/* Header bar (rendered via st.markdown) */
 .code-card-hdr {
     display: flex;
     align-items: center;
@@ -162,10 +161,6 @@ h3 { font-weight: 600 !important; color: var(--text-muted) !important; font-size
     letter-spacing: 0.08em;
 }
 
-/* Make the st.code block that immediately follows a card header
-   look like it's part of the same card by removing its top radius
-   and stitching the border. Streamlit wraps st.code in
-   [data-testid="stCode"] > div > pre  */
 .code-card-hdr + div [data-testid="stCode"],
 .code-card-hdr + div [data-testid="stCode"] > div {
     border-radius: 0 0 10px 10px !important;
@@ -177,14 +172,12 @@ h3 { font-weight: 600 !important; color: var(--text-muted) !important; font-size
     background: #0d1117 !important;
     border: 1px solid rgba(255,255,255,0.09) !important;
     border-top: none !important;
-    /* expand vertically — let content breathe */
     max-height: none !important;
     overflow-y: visible !important;
     white-space: pre !important;
     word-break: normal !important;
 }
 
-/* Remove the default top margin Streamlit adds between elements */
 .code-card-hdr + div { margin-top: 0 !important; }
 
 /* ── Floating bar ── */
@@ -299,7 +292,6 @@ st.markdown("""
             autoGrow(ta);
         });
     }
-    // Run now + watch for Streamlit rerenders
     attachToAll();
     new MutationObserver(attachToAll).observe(document.body, { childList: true, subtree: true });
 })();
@@ -329,12 +321,12 @@ if "input_counter" not in st.session_state:
 if "audio_counter" not in st.session_state:
     st.session_state.audio_counter = 0
 
+
 pipeline: VoiceAgentPipeline = st.session_state.pipeline
 
 # ───────────────── HELPERS ─────────────────
 
 def get_language(file_path: str | None, file_content: str | None = None) -> str:
-    """Detect language from extension, fall back to content heuristics."""
     lang_map = {
         ".py": "python", ".js": "javascript", ".ts": "typescript",
         ".jsx": "jsx", ".tsx": "tsx", ".html": "html", ".css": "css",
@@ -362,10 +354,6 @@ def get_language(file_path: str | None, file_content: str | None = None) -> str:
 
 
 def resolve_file_content(file_path: str | None, fallback: str) -> tuple[str, str | None]:
-    """
-    Return (content, filename).
-    Priority: disk file → in-memory fallback → empty.
-    """
     if file_path:
         p = Path(file_path)
         if p.exists() and p.is_file():
@@ -384,11 +372,6 @@ def resolve_file_content(file_path: str | None, fallback: str) -> tuple[str, str
 
 
 def render_code_card(code: str, language: str, filename: str | None = None):
-    """
-    Render a macOS-style titlebar, then st.code directly after.
-    CSS uses the adjacent-sibling selector (.code-card-hdr + div)
-    to stitch them into one visual card — no gap, no double border.
-    """
     fname = filename or f"output.{language}"
     st.markdown(f"""
     <div class="code-card-hdr">
@@ -401,8 +384,38 @@ def render_code_card(code: str, language: str, filename: str | None = None):
         <span class="code-lang">{language}</span>
     </div>
     """, unsafe_allow_html=True)
-    # st.code renders as the next sibling — CSS stitches it to the header
     st.code(code, language=language, line_numbers=True)
+
+
+def get_mime_type(file_path: str | None) -> str:
+    """
+    BUG FIX: Return correct MIME type based on file extension.
+    Previously all downloads used 'text/plain' or 'application/pdf' arbitrarily,
+    causing PDFs to open inline in the browser instead of downloading,
+    and binary files to be served with wrong type.
+    """
+    if not file_path:
+        return "application/octet-stream"
+    ext = Path(file_path).suffix.lower()
+    mime_map = {
+        ".pdf":  "application/pdf",
+        ".py":   "text/x-python",
+        ".js":   "text/javascript",
+        ".ts":   "text/typescript",
+        ".html": "text/html",
+        ".css":  "text/css",
+        ".txt":  "text/plain",
+        ".md":   "text/markdown",
+        ".sh":   "text/x-sh",
+        ".json": "application/json",
+        ".yaml": "text/yaml",
+        ".yml":  "text/yaml",
+        ".cpp":  "text/x-c++src",
+        ".c":    "text/x-csrc",
+        ".java": "text/x-java",
+        ".zip":  "application/zip",
+    }
+    return mime_map.get(ext, "application/octet-stream")
 
 
 # ───────────────── SIDEBAR ─────────────────
@@ -441,6 +454,8 @@ with st.sidebar:
                         label=f"⬇ {f.name}",
                         data=fh.read(),
                         file_name=f.name,
+                        # BUG FIX: use correct mime type per file
+                        mime=get_mime_type(str(f)),
                         key=f"side_dl_{f.name}_{f.stat().st_mtime}",
                         use_container_width=True,
                     )
@@ -451,6 +466,7 @@ with st.sidebar:
                     "⬇ output.zip",
                     data=fh.read(),
                     file_name="output.zip",
+                    mime="application/zip",
                     key="zip_dl",
                 )
     else:
@@ -483,7 +499,6 @@ BADGE_MAP = {
     "compound":     ("⚡ compound",     "badge-compound"),
 }
 
-# ── Empty state ──
 if not st.session_state.chat_context:
     st.markdown("""
     <div class="empty-state">
@@ -492,7 +507,6 @@ if not st.session_state.chat_context:
     </div>
     """, unsafe_allow_html=True)
 
-# ── Render messages ──
 for msg in st.session_state.chat_context[-30:]:
 
     if msg["role"] == "user":
@@ -509,18 +523,68 @@ for msg in st.session_state.chat_context[-30:]:
         file_path   = msg.get("file_path")
         content     = msg.get("content") or ""
 
-        # Badge
         badge_label, badge_cls = BADGE_MAP.get(intent_key, ("🤖 response", "badge-chat"))
         st.markdown(f"<span class='badge {badge_cls}'>{badge_label}</span>", unsafe_allow_html=True)
 
-        # Resolve actual file content
+        # ── COMPOUND: render each sub-task separately ──
+        if intent_key == "compound" and msg.get("all_results"):
+            for i, sub_res in enumerate(msg["all_results"]):
+                sub_intent  = sub_res.get("intent", "general_chat")
+                sub_fp      = sub_res.get("file_path")
+                sub_fc      = sub_res.get("file_content") or ""
+                sub_output  = sub_res.get("output", "")
+
+                sub_badge_label, sub_badge_cls = BADGE_MAP.get(sub_intent, ("🤖 response", "badge-chat"))
+                st.markdown(
+                    f"<span class='badge {sub_badge_cls}' style='margin-top:10px'>"
+                    f"Task {i+1} · {sub_badge_label}</span>",
+                    unsafe_allow_html=True,
+                )
+
+                actual_code, actual_name = resolve_file_content(sub_fp, sub_fc)
+
+                if sub_intent in ("write_code", "create_file", "summarize") and actual_code:
+                    lang = get_language(sub_fp, actual_code)
+                    render_code_card(actual_code, lang, actual_name)
+                    dl_name = actual_name or f"output_{i}.{lang}"
+                    st.download_button(
+                        label=f"⬇  Download  {dl_name}",
+                        data=actual_code.encode("utf-8"),
+                        file_name=dl_name,
+                        mime=get_mime_type(sub_fp) if sub_fp else "text/plain",
+                        key=f"compound_dl_{id(msg)}_{i}",
+                    )
+                elif sub_fp:
+                    p = Path(sub_fp)
+                    if p.exists() and p.is_dir():
+                        p = Path(pipeline.zip_output())
+                    if p.exists() and p.is_file():
+                        with open(p, "rb") as fh:
+                            st.download_button(
+                                f"⬇  Download  {p.name}",
+                                data=fh.read(),
+                                file_name=p.name,
+                                # BUG FIX: was hardcoded "application/octet-stream", now dynamic
+                                mime=get_mime_type(str(p)),
+                                key=f"compound_dl_other_{id(msg)}_{i}",
+                            )
+                else:
+                    # plain text output (general_chat / summarize without save)
+                    st.markdown(f"""
+                    <div class="msg-agent">
+                        <div class="av">🤖</div>
+                        <div class="bbl">{sub_output}</div>
+                    </div>
+                    """, unsafe_allow_html=True)
+            # spacer between compound block and next message
+            st.markdown("<div style='height:6px'></div>", unsafe_allow_html=True)
+            continue
+
         actual_code, actual_name = resolve_file_content(file_path, raw_content)
 
-        # ── File/code intent: show reply text + code block + download ──
         if intent_key in ("write_code", "create_file", "summarize") and actual_code:
             lang = get_language(file_path, actual_code)
 
-            # Always show the agent's text reply
             if content:
                 st.markdown(f"""
                 <div class="msg-agent">
@@ -529,20 +593,18 @@ for msg in st.session_state.chat_context[-30:]:
                 </div>
                 """, unsafe_allow_html=True)
 
-            # Code card with syntax highlighting
             render_code_card(actual_code, lang, actual_name)
 
-            # Download button right below code
             dl_name = actual_name or f"output.{lang}"
             st.download_button(
                 label=f"⬇  Download  {dl_name}",
                 data=actual_code.encode("utf-8"),
                 file_name=dl_name,
-                mime="text/plain",
+                # BUG FIX: use correct mime instead of always "text/plain"
+                mime=get_mime_type(file_path) if file_path else "text/plain",
                 key=f"dl_{id(msg)}",
             )
 
-        # ── general_chat or any intent without a file: just show text ──
         else:
             st.markdown(f"""
             <div class="msg-agent">
@@ -551,7 +613,6 @@ for msg in st.session_state.chat_context[-30:]:
             </div>
             """, unsafe_allow_html=True)
 
-            # Download for non-code files (folders etc.)
             if file_path and intent_key in ("create_file", "write_letter", "create_folder", "summarize"):
                 p = Path(file_path)
                 if p.exists() and p.is_dir():
@@ -563,7 +624,9 @@ for msg in st.session_state.chat_context[-30:]:
                             f"⬇  Download  {p.name}",
                             data=fh.read(),
                             file_name=p.name,
-                            mime="application/pdf",
+                            # BUG FIX: was always "application/pdf" even for .txt files!
+                            # Now correctly detects PDF vs txt vs other types.
+                            mime=get_mime_type(str(p)),
                             key=f"dl_other_{p.name}_{id(msg)}",
                         )
 
@@ -582,12 +645,18 @@ if st.session_state.pending_action:
 
     with c1:
         if st.button("✅ Confirm & Execute", use_container_width=True):
-            result        = pipeline.execute_action(pa, confirmed=True)
+            result = pipeline.execute_action(
+                {
+                    **pa,
+                    "context": st.session_state.chat_context[-10:],
+                },
+                confirmed=True,
+            )
             _reply        = result.get("output", result.get("message", "Done."))
             _file_path    = result.get("file_path")
             _file_content = result.get("file_content") or ""
+            _all_results  = result.get("all_results")
 
-            # Always try reading from disk
             if _file_path and not _file_content:
                 _p = Path(_file_path)
                 if _p.exists() and _p.is_file():
@@ -602,6 +671,7 @@ if st.session_state.pending_action:
                 "intent":       pa["intent"],
                 "file_path":    _file_path,
                 "file_content": _file_content,
+                "all_results":  _all_results,
             })
             clean_intent = pa["intent"].replace(".arrow_down_", "")
 
@@ -646,6 +716,7 @@ if st.session_state.pending_action:
                         "⬇ Download Current File",
                         data=fh.read(),
                         file_name=p.name,
+                        mime=get_mime_type(str(p)),
                         use_container_width=True,
                         key="zip_dl_confirm",
                     )
@@ -655,7 +726,7 @@ if st.session_state.pending_action:
 
 st.markdown("<div class='floating-bar'>", unsafe_allow_html=True)
 
-c1, c2, c3, c4, c5 = st.columns([0.05, 0.05, 0.05, 1, 0.08])
+c1, c2, c3, c4, c5 = st.columns([1, 1, 1, 12, 2])
 
 with c1:
     with st.popover("🎤"):
@@ -692,13 +763,11 @@ st.markdown("</div>", unsafe_allow_html=True)
 
 
 # ───────────────── RESOLVE AUDIO ─────────────────
-# Audio is only picked up when the user has NOT typed a text prompt.
-# This prevents a stale audio widget from hijacking a fresh text query.
 
 audio_bytes = None
 
 if not (prompt and prompt.strip()):
-    if "mic_audio" in dir() and mic_audio is not None:
+    if mic_audio is not None:
         audio_bytes = mic_audio.read() if hasattr(mic_audio, "read") else bytes(mic_audio)
 
     if audio_bytes is None and uploaded_audio is not None:
@@ -711,7 +780,6 @@ if send and not st.session_state.pending_action and (prompt.strip() if prompt el
 
     with st.status("Processing…", expanded=True) as status:
 
-        # ── Step 1: STT ──
         if audio_bytes:
             st.write("🎙️ Transcribing audio…")
             try:
@@ -724,14 +792,11 @@ if send and not st.session_state.pending_action and (prompt.strip() if prompt el
 
         st.write(f"📝 **Transcript:** {transcript}")
 
-        # ── Step 2: Intent detection ──
-        # FULL chat_context passed every time so the model has conversation
-        # history and won't re-classify previous intents on new queries.
         st.write("🧠 Detecting intent…")
         try:
             intent_data = pipeline.detect_intent(
                 transcript,
-                st.session_state.chat_context,  # ← full history always
+                st.session_state.chat_context,
             )
         except Exception as e:
             st.error(f"Intent detection failed: {e}")
@@ -740,14 +805,12 @@ if send and not st.session_state.pending_action and (prompt.strip() if prompt el
         intent = intent_data.get("intent", "general_chat")
         st.write(f"🎯 **Intent:** `{intent}`")
 
-        # ── Add user message to context ──
         st.session_state.chat_context.append({
             "role":    "user",
             "content": transcript,
         })
 
-        # ── Step 3: Human-in-loop ──
-        FILE_OPS = {"create_file", "write_code", "create_folder"}
+        FILE_OPS = {"create_file", "write_code", "create_folder", "write_letter", "compound"}
         if intent in FILE_OPS and confirm_files:
             status.update(label="⏳ Waiting for confirmation…", state="running")
             st.session_state.pending_action = {
@@ -758,11 +821,14 @@ if send and not st.session_state.pending_action and (prompt.strip() if prompt el
             st.session_state.input_counter += 1
             st.rerun()
 
-        # ── Step 4: Execute ──
         st.write("⚙️ Executing…")
         try:
             result = pipeline.execute_action(
-                {**intent_data, "transcript": transcript},
+                {
+                    **intent_data,
+                    "transcript": transcript,
+                    "context": st.session_state.chat_context[-10:],
+                },
                 confirmed=True,
             )
         except Exception as e:
@@ -771,10 +837,10 @@ if send and not st.session_state.pending_action and (prompt.strip() if prompt el
 
         status.update(label="✅ Done", state="complete")
 
-    # ── Resolve file content (disk-first) ──
     reply        = result.get("output", result.get("message", "Done."))
     file_path    = result.get("file_path")
     file_content = result.get("file_content") or ""
+    all_results  = result.get("all_results")
 
     if file_path and not file_content:
         _p = Path(file_path)
@@ -784,13 +850,13 @@ if send and not st.session_state.pending_action and (prompt.strip() if prompt el
             except Exception:
                 pass
 
-    # ── Append to chat ──
     st.session_state.chat_context.append({
         "role":         "assistant",
         "content":      reply,
         "intent":       intent,
         "file_path":    file_path,
         "file_content": file_content,
+        "all_results":  all_results,
     })
 
     st.session_state.history.append({
@@ -801,5 +867,5 @@ if send and not st.session_state.pending_action and (prompt.strip() if prompt el
 
     st.session_state.chat_input = ""
     st.session_state.input_counter += 1
-    st.session_state.audio_counter += 1   # clears mic + file upload widgets
+    st.session_state.audio_counter += 1
     st.rerun()
