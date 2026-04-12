@@ -6,7 +6,11 @@ import re
 import zipfile
 import dotenv
 from pathlib import Path
-from fpdf import FPDF
+from reportlab.lib.pagesizes import A4
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer
+from reportlab.lib.styles import getSampleStyleSheet
+from reportlab.lib.units import mm
+
 env_path = Path(__file__).parent / ".env"
 dotenv.load_dotenv(env_path)
 
@@ -16,7 +20,6 @@ OUTPUT_DIR.mkdir(exist_ok=True)
 class VoiceAgentPipeline:
 
     def __init__(self):
-        
         self.stt_provider = os.getenv("STT_PROVIDER", "groq")
         self.llm_provider = os.getenv("LLM_PROVIDER", "groq")
 
@@ -53,7 +56,6 @@ class VoiceAgentPipeline:
             messages = [{"role": "system", "content": system}]
 
             if context:
-                # Keep last 10 messages = 5 full turns (user + assistant pairs)
                 for msg in context[-10:]:
                     messages.append({
                         "role": msg["role"],
@@ -74,19 +76,19 @@ class VoiceAgentPipeline:
             usage = getattr(resp, "usage", None)
 
             tokens = {
-                "prompt": usage.prompt_tokens if usage else 0,
+                "prompt":     usage.prompt_tokens     if usage else 0,
                 "completion": usage.completion_tokens if usage else 0,
-                "total": usage.total_tokens if usage else 0,
+                "total":      usage.total_tokens      if usage else 0,
             }
 
             yield {
-                "text": text if text else "No response generated.",
+                "text":   text if text else "No response generated.",
                 "tokens": tokens
             }
 
         except Exception as e:
             yield {
-                "text": f"Error: {str(e)}",
+                "text":   f"Error: {str(e)}",
                 "tokens": {"prompt": 0, "completion": 0, "total": 0}
             }
 
@@ -194,12 +196,11 @@ The handler will pull the content from context automatically.
 Do NOT classify these as general_chat.
 """
 
-        # Build messages with last 5 turns of context so classifier understands follow-ups
         classifier_messages = [{"role": "system", "content": system}]
         if context:
             for msg in context[-10:]:
                 classifier_messages.append({
-                    "role": msg["role"],
+                    "role":    msg["role"],
                     "content": msg["content"],
                 })
         classifier_messages.append({"role": "user", "content": text})
@@ -222,10 +223,7 @@ Do NOT classify these as general_chat.
     def _keyword_intent(self, text: str) -> dict:
         t = text.lower()
 
-        # -----------------------------
-        # FOOD / RECIPE — must check BEFORE code keywords
-        # so "recipe" or "kaise banate" never triggers write_code
-        # -----------------------------
+        # FOOD / RECIPE — check BEFORE code keywords
         food_keywords = [
             "recipe", "banao", "banate", "khana", "food", "cook",
             "dish", "ingredient", "tadka", "masala", "curry",
@@ -234,136 +232,52 @@ Do NOT classify these as general_chat.
             "chai", "coffee", "juice", "sauce", "soup",
         ]
         if any(x in t for x in food_keywords):
-            return {
-                "intent": "general_chat",
-                "filename": None,
-                "language": None,
-                "sub_intents": None
-            }
+            return {"intent": "general_chat", "filename": None, "language": None, "sub_intents": None}
 
-        # -----------------------------
-        # COMPOUND — "and" OR multiple distinct action keywords in one request
-        # -----------------------------
+        # COMPOUND
         action_keywords = ["write", "make", "create", "generate", "summarize", "explain", "code", "letter", "file"]
         action_hits = sum(1 for kw in action_keywords if kw in t)
         has_comma_compound = "," in t and action_hits >= 2
-
         if " and " in t or has_comma_compound:
-            return {
-                "intent": "compound",
-                "filename": None,
-                "language": None,
-                "sub_intents": None,
-                "tasks": None,
-            }
+            return {"intent": "compound", "filename": None, "language": None, "sub_intents": None, "tasks": None}
 
-        # -----------------------------
-        # WRITE CODE (highest priority among tech intents)
-        # Only trigger on explicit programming keywords
-        # -----------------------------
+        # WRITE CODE
         if any(x in t for x in [
-            "write code",
-            "generate code",
-            "code for",
-            "linked list",
-            "stack overflow",  # tightened: "stack" alone too broad
-            "data structure",
-            "algorithm",
-            "implement",
-            " function ",      # space-padded to avoid "function" in general English
-            "program to",      # "program to do X" vs generic "program"
-            "write a program",
-            "python script",
-            "cpp program",
-            "c++ program",
-            "javascript code",
-            "js code",
-            "java code",
-            "emu32",
+            "write code", "generate code", "code for", "linked list",
+            "stack overflow", "data structure", "algorithm", "implement",
+            " function ", "program to", "write a program", "python script",
+            "cpp program", "c++ program", "javascript code", "js code",
+            "java code", "emu32",
         ]):
-
             language = "python"
+            if "cpp" in t or "c++" in t:            language = "cpp"
+            elif "java" in t:                        language = "java"
+            elif "javascript" in t or " js " in t:  language = "javascript"
+            elif "c#" in t:                          language = "csharp"
+            elif "c " in t or " c program" in t:    language = "c"
+            elif "typescript" in t or "ts" in t:     language = "typescript"
+            elif "html" in t:                        language = "html"
+            elif "css" in t:                         language = "css"
+            elif "bash" in t:                        language = "bash"
+            return {"intent": "write_code", "filename": None, "language": language, "sub_intents": None}
 
-            if "cpp" in t or "c++" in t:
-                language = "cpp"
-            elif "java" in t:
-                language = "java"
-            elif "javascript" in t or " js " in t:
-                language = "javascript"
-            elif "c#" in t:
-                language = "csharp"
-            elif "c " in t or " c program" in t:
-                language = "c"
-            elif "typescript" in t or "ts" in t:
-                language = "typescript"
-            elif "html" in t:
-                language = "html"
-            elif "css" in t:
-                language = "css"
-            elif "bash" in t:
-                language = "bash"
-
-            return {
-                "intent": "write_code",
-                "filename": None,
-                "language": language,
-                "sub_intents": None
-            }
-
-        # -----------------------------
         # CREATE FILE
-        # -----------------------------
         if ("create" in t or "make" in t) and "file" in t:
-            return {
-                "intent": "create_file",
-                "filename": None,
-                "language": None,
-                "sub_intents": None
-            }
+            return {"intent": "create_file", "filename": None, "language": None, "sub_intents": None}
 
-        # -----------------------------
         # CREATE FOLDER
-        # -----------------------------
-        if any(x in t for x in ["folder", "project", "structure"]):
-            return {
-                "intent": "create_folder",
-                "filename": "project",
-                "language": None,
-                "sub_intents": None
-            }
+        if any(x in t for x in ["folder", "project", "structure", "fastapi", "zip folder", "zip mein"]):
+            return {"intent": "create_folder", "filename": "project", "language": None, "sub_intents": None}
 
-        # -----------------------------
         # LETTER
-        # -----------------------------
         if any(x in t for x in ["letter", "application", "email"]):
-            return {
-                "intent": "write_letter",
-                "filename": "letter.txt",
-                "language": "text",
-                "sub_intents": None
-            }
+            return {"intent": "write_letter", "filename": "letter.txt", "language": "text", "sub_intents": None}
 
-        # -----------------------------
         # SUMMARY
-        # -----------------------------
-        if any(x in t for x in [
-            "summarize",
-            "summary",
-            "summarise",
-            "short mein",
-            "tldr",
-        ]):
-            return {
-                "intent": "summarize",
-                "filename": None,
-                "language": None,
-                "sub_intents": None
-            }
+        if any(x in t for x in ["summarize", "summary", "summarise", "short mein", "tldr"]):
+            return {"intent": "summarize", "filename": None, "language": None, "sub_intents": None}
 
-        # -----------------------------
-        # SAVE FOLLOW-UP — "txt mein save kar", "save kar", "file mein de" etc.
-        # Yeh general_chat se pehle check karna zaroori hai
-        # -----------------------------
+        # SAVE FOLLOW-UP
         save_keywords = [
             "save kar", "save it", "save this", "save karo",
             "txt mein", "txt file", "text file", "file mein save",
@@ -371,19 +285,9 @@ Do NOT classify these as general_chat.
             "as txt", ".txt", "isko save", "save as",
         ]
         if any(x in t for x in save_keywords):
-            return {
-                "intent": "create_file",
-                "filename": "output.txt",
-                "language": "text",
-                "sub_intents": None
-            }
+            return {"intent": "create_file", "filename": "output.txt", "language": "text", "sub_intents": None}
 
-        return {
-            "intent": "general_chat",
-            "filename": None,
-            "language": None,
-            "sub_intents": None
-        }
+        return {"intent": "general_chat", "filename": None, "language": None, "sub_intents": None}
 
     # =========================================================
     # EXECUTE  —  dispatch to correct handler
@@ -395,39 +299,22 @@ Do NOT classify these as general_chat.
 
         data.setdefault("context", [])
 
-        # ── BUG FIX: Removed the aggressive intent override that was turning
-        # general_chat (recipes, etc.) into write_code.
-        #
-        # The old logic used broad keywords like "sort", "print(", "import"
-        # which appear in everyday Hindi/English sentences and recipes.
-        #
-        # New logic: only override create_file → write_code when transcript
-        # contains VERY explicit programming patterns (parentheses + dot notation,
-        # or explicit "program to / write code" phrases). General chat like recipes
-        # is NEVER reclassified here.
-        # -----------------------------------------------------------------
         explicit_code_signals = [
-            "write code",
-            "generate code",
-            "program to ",
-            "write a program",
-            "def ",          # actual Python syntax in input
-            "int main(",     # C/C++ syntax
-            "public static", # Java
+            "write code", "generate code", "program to ",
+            "write a program", "def ", "int main(", "public static",
         ]
         if intent == "create_file":
             if any(x in text for x in explicit_code_signals):
                 intent = "write_code"
-        # NOTE: general_chat is NEVER overridden here.
 
         handlers = {
-            "create_file": self._create_file,
-            "write_code": self._write_code,
-            "write_letter": self._write_letter,
-            "create_folder": self._create_folder,
+            "create_file":    self._create_file,
+            "write_code":     self._write_code,
+            "write_letter":   self._write_letter,
+            "create_folder":  self._create_folder,
             "create_project": self._create_folder,
-            "summarize": self._summarize,
-            "compound": self._compound,
+            "summarize":      self._summarize,
+            "compound":       self._compound,
         }
 
         handler = handlers.get(intent, self._chat)
@@ -438,32 +325,24 @@ Do NOT classify these as general_chat.
     # =========================================================
 
     def _chat(self, d: dict) -> dict:
-        prompt   = d["transcript"]
-        context  = d.get("context", [])
-        t        = prompt.lower()
+        prompt  = d["transcript"]
+        context = d.get("context", [])
+        t       = prompt.lower()
 
-        # ── SAVE FOLLOW-UP FIX ──────────────────────────────────────────────
-        # Agar user ne short message mein "save/txt" bola aur context mein
-        # pichla assistant response hai, toh woh content file mein save karo.
-        # Yeh tab hota hai jab detect_intent ne "general_chat" diya lekin
-        # user clearly pichla jawab save karna chahta tha.
-        # ────────────────────────────────────────────────────────────────────
         save_triggers = [
             "save kar", "save it", "save this", "save karo",
             "txt mein", "txt file", "text file", "file mein save",
             "file bana", "file de do", "mein de do", "mein save",
             "as txt", ".txt", "isko save", "save as",
         ]
-        is_short = len(prompt.split()) <= 8
+        is_short   = len(prompt.split()) <= 8
         wants_save = any(x in t for x in save_triggers)
 
         if is_short and wants_save and context:
-            # Pichla assistant message dhundo
             prev_content = None
             for msg in reversed(context):
                 if msg.get("role") == "assistant":
                     candidate = msg.get("content", "").strip()
-                    # Token stats line hata do
                     candidate = re.sub(r"\n+🔢 Tokens:.*", "", candidate).strip()
                     if len(candidate.split()) > 10:
                         prev_content = candidate
@@ -484,20 +363,17 @@ Do NOT classify these as general_chat.
 
         result = list(self.stream_chat(prompt, context))[0]
 
-        full = result["text"]
+        full   = result["text"] or "No response generated."
         tokens = result["tokens"]
 
-        if not full:
-            full = "No response generated."
-
-        time = tokens['total'] * 0.0005
+        time  = tokens['total'] * 0.0005
         stats = f"\n\n🔢 Tokens: {tokens['total']} | ⏱️ est. time: {time:.2f}s"
 
         return {
-            "intent": "general_chat",
-            "output": full + stats,
-            "tokens": tokens,
-            "file_path": None
+            "intent":    "general_chat",
+            "output":    full + stats,
+            "tokens":    tokens,
+            "file_path": None,
         }
 
     # =========================================================
@@ -510,7 +386,7 @@ Do NOT classify these as general_chat.
 
         save = bool(re.search(r"\bsave\b|\bfile\b|\btxt\b", transcript, re.IGNORECASE))
 
-        is_followup = len(transcript.split()) <= 6
+        is_followup       = len(transcript.split()) <= 6
         text_to_summarize = transcript
 
         if is_followup and context:
@@ -537,30 +413,14 @@ TEXT:
 {text_to_summarize}
 """
 
-        result = list(self.stream_chat(
-            prompt,
-            context=None,
-            system="You are a summarizer. Never output code."
-        ))[0]
-
+        result  = list(self.stream_chat(prompt, context=None, system="You are a summarizer. Never output code."))[0]
         summary = result["text"]
         tokens  = result["tokens"]
 
-        if any(x in summary.lower() for x in [
-            "def ",
-            "import ",
-            "python",
-            "javascript",
-            "function(",
-            "```"
-        ]):
-            result = list(self.stream_chat(
-                prompt,
-                context=None,
-                system=(
-                    "You are a summarizer. "
-                    "Return only plain prose paragraphs. No code, no bullets, no markdown."
-                )
+        if any(x in summary.lower() for x in ["def ", "import ", "python", "javascript", "function(", "```"]):
+            result  = list(self.stream_chat(
+                prompt, context=None,
+                system="You are a summarizer. Return only plain prose paragraphs. No code, no bullets, no markdown."
             ))[0]
             summary = result["text"]
             tokens  = result["tokens"]
@@ -570,11 +430,11 @@ TEXT:
 
         if not save:
             return {
-                "intent": "summarize",
-                "output": summary,
-                "file_path": None,
+                "intent":       "summarize",
+                "output":       summary,
+                "file_path":    None,
                 "file_content": summary,
-                "filename": None
+                "filename":     None,
             }
 
         filename = "summary.txt"
@@ -582,12 +442,12 @@ TEXT:
         path.write_text(summary, encoding="utf-8")
 
         return {
-            "intent": "summarize",
-            "output": summary + f"\n\n📊 Tokens Used: {tokens['total']}",
-            "file_path": str(path),
+            "intent":       "summarize",
+            "output":       summary + f"\n\n📊 Tokens Used: {tokens['total']}",
+            "file_path":    str(path),
             "file_content": summary,
-            "filename": filename,
-            "tokens": tokens
+            "filename":     filename,
+            "tokens":       tokens,
         }
 
     # =========================================================
@@ -595,15 +455,11 @@ TEXT:
     # =========================================================
 
     def _create_file(self, d: dict) -> dict:
-        filename  = self._safe_filename(d.get("filename") or "output.txt")
-        path      = OUTPUT_DIR / filename
-        context   = d.get("context", [])
+        filename   = self._safe_filename(d.get("filename") or "output.txt")
+        path       = OUTPUT_DIR / filename
+        context    = d.get("context", [])
         transcript = d.get("transcript", "").lower()
 
-        # ── SAVE FOLLOW-UP FIX ──────────────────────────────────────────────
-        # Agar yeh follow-up save request hai (short + save keyword),
-        # toh pichla assistant response file mein likhdo, empty stub nahi.
-        # ────────────────────────────────────────────────────────────────────
         save_triggers = [
             "save kar", "save it", "save this", "save karo",
             "txt mein", "txt file", "text file", "file mein save",
@@ -633,13 +489,12 @@ TEXT:
                 "output":       f"✅ Saved to output/{filename}",
             }
 
-        # Normal empty file creation
         ext = path.suffix.lower()
         stubs = {
-            ".py": '''"""\nCreated by VoiceAgent\n"""\n\n''',
-            ".js": "// Created by VoiceAgent\n\n",
+            ".py":   '"""\nCreated by VoiceAgent\n"""\n\n',
+            ".js":   "// Created by VoiceAgent\n\n",
             ".html": "<!DOCTYPE html>\n<html>\n<body>\n\n</body>\n</html>\n",
-            ".md": f"# {path.stem}\n\n",
+            ".md":   f"# {path.stem}\n\n",
         }
         file_content_stub = stubs.get(ext, "")
         path.write_text(file_content_stub, encoding="utf-8")
@@ -652,13 +507,15 @@ TEXT:
             "output":       f"✅ Created output/{filename}",
         }
 
-
     # =========================================================
-    # CREATE FOLDER + FILES (GENERIC)
+    # CREATE FOLDER + FILES
     # =========================================================
 
     def _create_folder(self, d: dict) -> dict:
-        text = d["transcript"].lower()
+        import json
+
+        transcript = d["transcript"]
+        t_lower    = transcript.lower()
 
         name = d.get("filename") or "project"
         name = self._safe_filename(name)
@@ -666,51 +523,114 @@ TEXT:
         base = OUTPUT_DIR / name
         base.mkdir(parents=True, exist_ok=True)
 
-        created = []
+        wants_crud_split = any(x in t_lower for x in [
+            "alag alag", "alag file", "different files", "separate files",
+            "har operation", "crud alag", "split kar", "alag kar",
+        ])
 
-        if "fastapi" in text:
-            (base / "routers").mkdir(exist_ok=True)
-            (base / "models").mkdir(exist_ok=True)
-            (base / "schemas").mkdir(exist_ok=True)
+        if wants_crud_split:
+            plan_prompt = f"""
+    User wants CRUD operations split into separate files for: {transcript}
 
-            files = {
-                "main.py": "from fastapi import FastAPI\n\napp = FastAPI()\n\n@app.get('/')\ndef read_root():\n    return {'msg':'hello'}\n",
-                "routers/items.py": "from fastapi import APIRouter\n\nrouter = APIRouter()\n\n@router.get('/')\ndef items():\n    return []\n",
-                "models/__init__.py": "",
-                "schemas/__init__.py": "",
-            }
+    Return ONLY a JSON array where EACH CRUD operation (Create, Read, Update, Delete)
+    is its own file, plus a main.py that imports and uses all of them.
 
-        elif "react" in text:
-            (base / "components").mkdir(exist_ok=True)
+    [
+    {{"filename": "create_ops.py", "description": "Functions to INSERT / CREATE records in the database"}},
+    {{"filename": "read_ops.py",   "description": "Functions to SELECT / READ / fetch records from the database"}},
+    {{"filename": "update_ops.py", "description": "Functions to UPDATE existing records in the database"}},
+    {{"filename": "delete_ops.py", "description": "Functions to DELETE records from the database"}},
+    {{"filename": "db.py",         "description": "Database connection and setup (SQLite or in-memory)"}},
+    {{"filename": "main.py",       "description": "Entry point: imports all crud modules and demonstrates each operation"}}
+    ]
 
-            files = {
-                "App.jsx": "export default function App(){ return <h1>Hello</h1> }",
-                "main.jsx": "import App from './App'\n",
-                "components/Header.jsx": "export default function Header(){ return <div>Header</div> }"
-            }
-
-        elif "cpp" in text or "c++" in text:
-            files = {
-                "main.cpp": "#include <iostream>\nusing namespace std;\n\nint main(){\n cout<<\"Hello\";\n}\n"
-            }
-
+    Return ONLY the JSON array. No explanation, no markdown, no backticks.
+    """
         else:
-            files = {
-                "main.py": "def main():\n    print('hello project')\n\nif __name__=='__main__':\n    main()\n"
-            }
+            plan_prompt = f"""
+    User wants a Python project folder for: {transcript}
 
-        for path, content in files.items():
-            f = base / path
-            f.parent.mkdir(parents=True, exist_ok=True)
-            f.write_text(content)
-            created.append(str(f))
+    Return ONLY a JSON array of files to create. Each item:
+    {{"filename": "xxx.py", "description": "what this file should contain (detailed)"}}
+
+    Example for FastAPI CRUD + JWT + DB:
+    [
+    {{"filename": "database.py", "description": "SQLAlchemy engine, SessionLocal, Base setup with sqlite database connection"}},
+    {{"filename": "models.py",   "description": "SQLAlchemy User model with id, username, email, hashed_password fields"}},
+    {{"filename": "crud.py",     "description": "CRUD operations: create_user, get_user, get_users, update_user, delete_user using SQLAlchemy session"}},
+    {{"filename": "auth.py",     "description": "JWT auth: create_access_token, verify_token using python-jose, password hashing with passlib bcrypt"}},
+    {{"filename": "schemas.py",  "description": "Pydantic schemas: UserCreate, UserResponse, Token, TokenData"}},
+    {{"filename": "main.py",     "description": "FastAPI app with routes for register, login (returns JWT), and protected CRUD endpoints"}}
+    ]
+
+    Return ONLY the JSON array. No explanation, no markdown, no backticks.
+    """
+
+        plan_result = list(self.stream_chat(
+            plan_prompt,
+            system="You are a code architect. Return only a raw JSON array, no markdown, no backticks."
+        ))[0]
+
+        raw = plan_result["text"].strip()
+        raw = re.sub(r"```(?:json)?\n?", "", raw)
+        raw = re.sub(r"```", "", raw)
+        raw = raw.strip()
+
+        match = re.search(r'\[.*\]', raw, re.DOTALL)
+        if match:
+            raw = match.group(0)
+
+        try:
+            file_plan = json.loads(raw)
+            if not isinstance(file_plan, list):
+                raise ValueError("Not a list")
+        except Exception:
+            file_plan = [
+                {"filename": "create_ops.py", "description": "Python functions to INSERT records into SQLite database using sqlite3 module. Include a function create_record(conn, data) that takes a connection and dict, and inserts into a 'records' table."},
+                {"filename": "read_ops.py",   "description": "Python functions to SELECT and READ records from SQLite database. Include get_all_records(conn) and get_record_by_id(conn, id) functions."},
+                {"filename": "update_ops.py", "description": "Python functions to UPDATE existing records in SQLite database. Include update_record(conn, id, new_data) function."},
+                {"filename": "delete_ops.py", "description": "Python functions to DELETE records from SQLite database. Include delete_record(conn, id) function."},
+                {"filename": "db.py",         "description": "SQLite database connection setup. Create a 'records' table with id, name, value columns. Include get_connection() function returning sqlite3 connection."},
+                {"filename": "main.py",       "description": "Entry point that imports all crud modules, creates DB connection, and demonstrates create, read, update, delete operations with sample data."},
+            ]
+
+        created = []
+        for item in file_plan:
+            fname = self._safe_filename(item.get("filename", "output.py"))
+            desc  = item.get("description", transcript)
+
+            code_prompt = (
+                f"Write complete, well-commented Python code for:\n\n{desc}\n\n"
+                "Rules:\n- No markdown fences\n- Return ONLY the code\n- 4 space indentation"
+            )
+            code_result = list(self.stream_chat(
+                code_prompt,
+                system="You are a Python code generator. Return ONLY raw Python code, no markdown, no explanation."
+            ))[0]
+            code = code_result.get("text", "# Error generating code").strip()
+            code = re.sub(r"```\w*\n?|```", "", code).strip()
+
+            fpath = base / fname
+            fpath.write_text(code, encoding="utf-8")
+            created.append(fname)
+
+        zip_path = OUTPUT_DIR / f"{name}.zip"
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            for f in base.rglob("*"):
+                if f.is_file():
+                    zf.write(f, Path(name) / f.relative_to(base))
 
         return {
-            "intent": "create_folder",
-            "file_path": str(base),
-            "output": f"✅ Created folder {name} with {len(created)} files"
+            "intent":       "create_folder",
+            "file_path":    str(zip_path),
+            "filename":     f"{name}.zip",
+            "file_content": "\n".join(created),
+            "output":       (
+                f"✅ Created '{name}' folder with {len(created)} files:\n"
+                + "\n".join(f"  • {f}" for f in created)
+                + "\n📦 ZIP ready to download!"
+            ),
         }
-
     # =========================================================
     # WRITE CODE
     # =========================================================
@@ -733,9 +653,6 @@ TEXT:
                 "bash":       ".sh",
                 "text":       ".txt",
             }
-
-            # BUG FIX: agar user ne transcript mein "txt file" ya "text file" bola ho
-            # toh extension .txt rakho, language-based extension mat do
             transcript_lower = description.lower()
             if any(x in transcript_lower for x in ["in txt", "in a txt", "txt file", "text file", "as txt", ".txt"]):
                 filename = "generated.txt"
@@ -753,7 +670,16 @@ TEXT:
 
         path.parent.mkdir(parents=True, exist_ok=True)
 
-        code = "".join(self.stream_code(description, language)).strip()
+        code_prompt = (
+            f"Write complete, well-commented {language} code for:\n\n{description}\n\n"
+            "Rules:\n- No markdown fences\n- Return ONLY the code\n- 4 space indentation"
+        )
+        code_result = list(self.stream_chat(
+            code_prompt,
+            system=f"You are a {language} code generator. Return ONLY raw code, no markdown, no explanation."
+        ))[0]
+        code = code_result.get("text", "# Error generating code").strip()
+        code = re.sub(r"```\w*\n?|```", "", code).strip()
         path.write_text(code, encoding="utf-8")
 
         return {
@@ -765,27 +691,30 @@ TEXT:
         }
 
     # =========================================================
-    # WRITE LETTER  —  BUG FIX: safe FPDF rendering
+    # WRITE LETTER  —  reportlab (Unicode-safe, never truncates)
     # =========================================================
 
     def _write_letter(self, d: dict) -> dict:
         text = d["transcript"]
 
         prompt = f"""
-Write a professional formal letter based on this request:
+        Write a professional formal letter based on this request:
 
-{text}
+        {text}
 
-Rules:
-- Proper formatting
-- Sender address
-- Date
-- Subject
-- Body
-- Closing
-- No markdown
-Return only the letter
-"""
+        STRICT RULES:
+        - Every single line must be LEFT aligned only
+        - Do NOT use two-column layout
+        - Do NOT put address on the right side
+        - Do NOT put anything in the right side, keep everything left aligned
+        - Do NOT use tabs or spaces to push text to the right
+        - Sender name and address: top left
+        - Date: below sender, left side
+        - Recipient name and address: below date, left side
+        - Subject, body, closing: all left aligned
+        - No markdown, no brackets like [Your Name] — use placeholder text like "John Doe" instead
+        - Return only the letter text, nothing else
+        """
 
         result = list(self.stream_chat(
             prompt,
@@ -802,10 +731,11 @@ Return only the letter
         filename = d.get("filename") or "letter.pdf"
         filename = self._safe_filename(filename)
 
-        # BUG FIX: agar user ne "txt" maanga ho transcript mein, toh .txt mein save karo
-        # Pehle yeh hamesha .pdf force karta tha chahe user kuch bhi bole
         transcript_lower = d.get("transcript", "").lower()
         want_txt = any(x in transcript_lower for x in ["in txt", "txt file", "text file", "as txt", ".txt"])
+
+        # FIX: define stats BEFORE if/else so it's always available in return
+        stats = f"\n\n📊 Stats:\n- 🔢 Tokens: {tokens.get('total', 0)}"
 
         if want_txt:
             if not filename.lower().endswith(".txt"):
@@ -813,34 +743,49 @@ Return only the letter
             path = OUTPUT_DIR / filename
             path.write_text(letter, encoding="utf-8")
             file_bytes = path.read_bytes()
+
         else:
             if not filename.lower().endswith(".pdf"):
                 filename += ".pdf"
             path = OUTPUT_DIR / filename
-            pdf = FPDF()
-            pdf.add_page()
-            pdf.set_auto_page_break(auto=True, margin=15)
-            pdf.set_left_margin(15)
-            pdf.set_right_margin(15)
-            pdf.set_font("Arial", size=12)
-            effective_width = pdf.w - pdf.l_margin - pdf.r_margin
+
+            styles = getSampleStyleSheet()
+            normal = styles["Normal"]
+            normal.fontName    = "Helvetica"
+            normal.fontSize    = 11
+            normal.leading     = 16
+            normal.leftIndent  = 0
+            normal.rightIndent = 0
+
+            doc = SimpleDocTemplate(
+                str(path),
+                pagesize=A4,
+                leftMargin=20 * mm,
+                rightMargin=20 * mm,
+                topMargin=20 * mm,
+                bottomMargin=20 * mm,
+            )
+            story = []
             for line in letter.split("\n"):
-                safe_line = line.encode("latin-1", errors="replace").decode("latin-1")
-                pdf.multi_cell(effective_width, 8, safe_line)
-            pdf.output(str(path))
+                if line.strip() == "":
+                    story.append(Spacer(1, 6))
+                else:
+                    safe = line.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                    story.append(Paragraph(safe, normal))
+
+            doc.build(story)
+
             with open(path, "rb") as f:
                 file_bytes = f.read()
 
-        stats = f"\n\n📊 Stats:\n- 🔢 Tokens: {tokens.get('total', 0)}"
-
         return {
-            "intent": "write_letter",
-            "filename": filename,
-            "file_path": str(path),
-            "output": letter + stats,
+            "intent":       "write_letter",
+            "filename":     filename,
+            "file_path":    str(path),
+            "output":       letter + stats,
             "file_content": letter,
-            "file_bytes": file_bytes,
-            "tokens": tokens,
+            "file_bytes":   file_bytes,
+            "tokens":       tokens,
         }
 
     # =========================================================
@@ -850,8 +795,7 @@ Return only the letter
     def _compound(self, d: dict) -> dict:
         text    = d["transcript"]
         context = d.get("context", [])
-
-        tasks = d.get("tasks")
+        tasks   = d.get("tasks")
 
         if not tasks:
             raw_parts = [p.strip() for p in re.split(r"\band\b|,(?!\s*\d)", text) if p.strip()]
@@ -895,14 +839,14 @@ Return only the letter
         }
 
     # =========================================================
-    # ZIP ALL OUTPUT FILES
+    # ZIP ALL OUTPUT FILES — top-level only, skips project subfolders
     # =========================================================
 
     def zip_output(self) -> str:
         zip_path = OUTPUT_DIR / "output.zip"
         with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-            for f in OUTPUT_DIR.iterdir():
-                if f.name != "output.zip" and f.is_file():
+            for f in OUTPUT_DIR.iterdir():      # top-level only, no rglob
+                if f.is_file() and f.name != "output.zip":
                     zf.write(f, f.name)
         return str(zip_path)
 
