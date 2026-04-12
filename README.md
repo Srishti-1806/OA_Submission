@@ -179,6 +179,6 @@ All file creation and code writing is **strictly confined to the `output/` folde
 
 ## 🔗 Links
 
-- **Demo Video**: _[YouTube link]_
-- **Article**: _[Dev.to / Medium / Substack link]_
+- **Demo Video**: https://www.youtube.com/watch?v=CogucxcxqlI
+- **Article**: https://dev.to/srishti1806/i-built-a-voice-controlled-local-ai-agent-that-actually-works-heres-everything-i-learned-3lal
 - **Submission Form**: https://forms.gle/5x32P7zr4NvyRgK6A
