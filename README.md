@@ -59,8 +59,8 @@ Audio Input (mic / file / text)
 ### 1. Clone the repo
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/voice-agent.git
-cd voice-agent
+git clone https://github.com/Srishti1806/OA_Submission.git
+cd OA_Submission
 ```
 
 ### 2. Create a virtual environment
@@ -100,6 +100,8 @@ streamlit run app.py
 
 Then open **http://localhost:8501** in your browser.
 
+
+**Alternatively: set api key in .env and run the command "./run.bat"
 ---
 
 ## 🔧 Provider Configuration
